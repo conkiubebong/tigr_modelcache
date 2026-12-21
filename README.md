@@ -16,10 +16,9 @@ descriptor not TANN semantics".
 
 ## Install
 
-Not installable yet (local draft). For local development, `daomai run` and
-`daomai build` resolve `tigr_modelcache` and its vendored dependencies
-(`sha256`, `tigrfs`) from this repository's own `module/` folder — no
-`daomai install` is required to run the tests below.
+For local development, DaoMai resolves the package from this checkout and
+its vendored SHA-256 and filesystem path helpers from `module/`. The native
+disk adapter additionally uses the sibling checkouts listed below.
 
 ## Quick start
 
@@ -40,6 +39,31 @@ cache.write_chunk(handle, chunk2)
 cache.finish_fetch(expected_digest)   # verifies the digest, then commits atomically
 ```
 
+Keep the returned handle when a transfer reconnects. A second writer for the
+same digest receives `RESOURCE_BUSY`. Check `contains(digest)` before
+starting a transfer. `pending_bytes()` reports partial bytes. Committed and
+partial bytes share the quota, and a rejected chunk leaves the existing
+transfer available for retry or abort.
+
+For native disk storage use a private, dedicated directory with one
+serialized cache owner. Create the cache with the same quota and object
+limit. Use `modelcache-linux` for a Linux build.
+
+```tigr
+from tigr_modelcache import ModelCache
+from tigr_modelcache.fsstore import FsStore
+
+cache = ModelCache(FsStore("cache", 1 << 20), 1 << 20)
+digest = cache.put([1, 2, 3])
+data = cache.get(digest)
+```
+
+`FsStore` publishes by rename within the cache directory. Opening a new cache
+on that directory removes abandoned fetch files and restores committed object
+sizes. New leases and LRU order are tracked in the current process. Reads
+check the digest. An operator can evict a corrupt object after releasing its
+leases and refetch it.
+
 Pin/refcount and eviction:
 
 ```tigr
@@ -50,22 +74,39 @@ cache.unpin(digest)
 
 ## Tests
 
-```
-daomai run tests/test_cache.tg
-daomai build tests/test_cache.tg -o out/test_cache.exe --target windows-x64
-out\test_cache.exe
+```powershell
+$runtime = Split-Path (Get-Command daomai).Source
+New-Item -ItemType Directory -Path out -Force | Out-Null
+daomai run tests/test_cache.tg --path $runtime --strict --no-cache
+daomai build tests/test_cache.tg --path $runtime --strict --no-cache --target windows-x64 -o out/test_cache.exe
+./out/test_cache.exe
+daomai build tests/test_cache.tg --path $runtime --strict --no-cache --target linux-x64 -o out/test-cache-linux
 ```
 
-Both print `ALL TESTS PASSED`.
+Run `out/test-cache-linux` on Linux. Each run prints `ALL TESTS PASSED`.
+
+For the native disk tests supply checkouts of `tigr_fs` and, on Windows,
+`tigr_win32`. These commands assume sibling repositories.
+
+```powershell
+daomai build tests/test_fsstore.tg --path $runtime --path ../tigr_fs --path ../tigr_win32 --strict --no-cache --target windows-x64 -o out/test_fsstore.exe
+./out/test_fsstore.exe
+daomai build tests/test_fsstore.tg --path $runtime --path ../tigr_fs --features modelcache-linux --strict --no-cache --target linux-x64 -o out/test-fsstore-linux
+```
+
+Run `out/test-fsstore-linux` on Linux. Both native disk tests print
+`DISK CACHE TESTS PASSED`. The disk adapter requires a native build. The
+memory and disk gates use DaoMai 0.2.36 and the source revisions below.
 
 ## Dependencies
 
 | Module | Real version checked | What this module uses it for |
 |---|---|---|
 | `tigr_sha256` | v0.4.0 (`E:\github\tigr_sha256\update.json`) | `sha256.sha256_hex(data)` for digest identity |
-| `tigr_fs` | v0.2.3 (`E:\github\tigr_fs\update.json`) | pure path layout only (`tigrfs.path.join`/`clean`); see "Gaps" below for the real disk-I/O adapter |
+| `tigr_fs` | v0.2.3 and native checkout `b8597a89aa29c0b1ddeb7b87bdc5dbd9b631f228` | vendored pure path helpers and external native filesystem adapter |
+| `tigr_win32` | native checkout `90d8acd0e407d677836f4d801232ac971f5b5856` | native Windows dependency of `tigr_fs` |
 
-Both are **vendored** under `module/` (real source copied verbatim from the
+SHA-256 and pure filesystem helpers are **vendored** under `module/` (source copied verbatim from the
 checkouts at `E:\github\tigr_sha256` and `E:\github\tigr_fs`, per
 `docs/modules.md`'s documented manual-installation layout: "place the source
 under `modules/` and keep its layout"), instead of fetched with
@@ -92,35 +133,8 @@ caller holding an `ArtifactKey` or `ModelManifest` passes its
 `weights_digest` field in here, per docs/05's "generic model descriptor not
 TANN semantics".
 
-## Gaps (stated plainly)
-
-- **The real disk-backed `Store` is not implemented or executed.**
-  `tigr_fs`'s actual file I/O (`write_atomic`, `rename_path`, `read_file`,
-  `file_size`, `create_dir_all`, ...) lives in `tigrfs_windows.tg` /
-  `tigrfs_linux.tg`, both of which call native code (`kernel32.dll` / libc)
-  through `tigr_win32` (Windows) — and `tigrfs_windows.tg`'s own docstring
-  says "Native builds only: `daomai build`; `daomai run` cannot call
-  kernel32." Vendoring that adapter would also require vendoring the whole
-  `tigr_win32` dependency, which was out of this task's scope. So the
-  put/get/quota/pin/eviction *logic* above is real and tested against a real
-  sha256 dependency, but the *disk* side of "atomic rename-based commit" is
-  only designed, not run: `layout.tg` defines the real on-disk path shape
-  (`objects/<aa>/<bb>/<digest>`, `tmp/<handle>`) using the real, vendored
-  `tigrfs.path` join/clean rules, matching the exact `Store` contract
-  `MemStore` already implements and `ModelCache` already tests against. A
-  follow-up `fsstore.tg` extending `tigr_modelcache.store.Store` and calling
-  `tigrfs_windows.write_file`/`rename_path`/`remove_file` (or the Linux
-  adapter) at those paths is the integration point; it needs a native build
-  and `tigr_fs` + `tigr_win32` actually installed to exercise.
-- Quota accounting only counts committed (`COLD`) bytes; an in-flight
-  `DOWNLOADING` fetch is not charged against quota until `finish_fetch`
-  verifies and commits it. A pathological number of concurrent partial
-  fetches could therefore grow unbounded on disk before quota ever sees
-  them. Not addressed here: this module has no concept of a connection or
-  fetch-count limit (that is `tigr_net`/the TigrClusterAI scheduler's job).
-- No network fetch: per the task's constraint, only the local cache
-  mechanics are implemented. `tigr_net` integration (actually transporting
-  bytes into `write_chunk`) is a documented extension point, not code here.
-- Eviction policy is strict LRU by `last_access_ms` among unpinned `COLD`
-  entries. No size-weighted or frequency-based policy was asked for or
-  built.
+Rename makes publication atomic for local readers. Persistence after power
+loss and synchronization between multiple owners require additional filesystem
+support. Callers supply the transport and bound the number of concurrent
+fetches. The current byte-list API materializes a whole artifact when it is
+verified or returned.

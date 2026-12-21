@@ -70,10 +70,8 @@ class CacheStats:
 
 
 class ModelCache:
-    """A local cache over one `Store` (see store.tg). `quota_bytes` bounds the
-    sum of committed (`COLD`) object sizes; in-flight downloads do not count
-    against quota until they commit, so quota is enforced against the final
-    size right before the atomic commit, not against partial writes."""
+    """A serialized cache over one Store. The quota covers committed bytes
+    and partial fetches together."""
     store: Store
     quota_bytes: int
     _entries: dict[str, CacheEntry]
@@ -86,6 +84,24 @@ class ModelCache:
         self.quota_bytes = quota_bytes
         self._entries = {}
         self._clock_ms = 0
+        self._restore()
+
+    def _restore(self) -> None:
+        digests: list[str] = self.store.digests()
+        for digest in digests:
+            self._restore_entry(digest)
+
+    def _restore_entry(self, digest: str) -> None:
+        size: int = self.store.size(digest)
+        if size > self.quota_bytes:
+            self.store.remove(digest)
+            return
+        self._enforce_quota(size)
+        entry: CacheEntry = CacheEntry(digest)
+        entry.byte_len = size
+        entry.state = CACHE_COLD
+        entry.last_access_ms = self._tick()
+        self._entries[digest] = entry
 
     def _tick(self) -> int:
         """Deterministic logical clock (no wall-clock dependency, so tests are
@@ -107,9 +123,8 @@ class ModelCache:
     def total_bytes(self) -> int:
         total: int = 0
         for d in self._entries:
-            e: CacheEntry = self._entries[d]
-            if e.state == CACHE_COLD:
-                total = total + e.byte_len
+            if self._entries[d].state == CACHE_COLD:
+                total = total + self._entries[d].byte_len
         return total
 
     def stats(self) -> CacheStats:
@@ -117,68 +132,89 @@ class ModelCache:
         count: int = 0
         pinned: int = 0
         for d in self._entries:
-            e: CacheEntry = self._entries[d]
-            if e.state == CACHE_COLD:
-                total = total + e.byte_len
+            if self._entries[d].state == CACHE_COLD:
+                total = total + self._entries[d].byte_len
                 count = count + 1
-                if e.is_pinned():
+                if self._entries[d].pin_count > 0:
                     pinned = pinned + 1
         return CacheStats(total, self.quota_bytes, count, pinned)
+
+    def pending_bytes(self) -> int:
+        """Return bytes written to in-flight fetches under this cache."""
+        total: int = 0
+        for digest in self._entries:
+            if self._entries[digest].state == CACHE_DOWNLOADING:
+                total = total + self._entries[digest].byte_len
+        return total
 
     # ------------------------------------------------------------------ resumable fetch
 
     def begin_fetch(self, expected_digest: str) -> str:
-        """Start (or resume tracking of) a partial fetch for `expected_digest`.
-        Returns a handle for `write_chunk`/`finish_fetch`. Safe to call again
-        for a digest already `COLD`: the caller should check `contains()`
-        first to skip a redundant fetch, but calling it anyway just starts a
-        fetch that `finish_fetch` will dedup away (see `Store.commit`)."""
+        """Open one writer per digest. Retain its handle to resume writing."""
         if not is_valid_digest(expected_digest):
             raise ValueError("MALFORMED/field.missing: not a sha256 digest: " + expected_digest)
+        state: str = self.state_of(expected_digest)
+        if state == CACHE_COLD or state == CACHE_DOWNLOADING:
+            raise ValueError("RESOURCE_BUSY/model.fetch: " + expected_digest + " is " + state)
         entry: CacheEntry = CacheEntry(expected_digest)
         entry.handle = self.store.begin()
+        handle: str = entry.handle
         self._entries[expected_digest] = entry
-        return entry.handle
+        return handle
 
     def write_chunk(self, handle: str, chunk: list[int]) -> None:
         """Append bytes to an open fetch. Call this any number of times
         (resumable: a caller that reconnects mid-fetch keeps calling it on the
         same handle); nothing is visible under the digest until `finish_fetch`."""
-        self.store.write(handle, chunk)
+        digest: str = self._fetch_digest(handle)
+        if digest == "":
+            raise ValueError("RESOURCE_CLOSED/buffer.closed: no such fetch handle")
+        for byte in chunk:
+            if byte < 0 or byte > 255:
+                raise ValueError("MALFORMED/int.range: expected bytes in 0..255")
+        self._enforce_quota(len(chunk))
+        try:
+            self.store.write(handle, chunk)
+        except:
+            self.abort_fetch(digest)
+            raise
+        self._entries[digest].byte_len = self._entries[digest].byte_len + len(chunk)
+
+    def _fetch_digest(self, handle: str) -> str:
+        for digest in self._entries:
+            if self._entries[digest].state == CACHE_DOWNLOADING and self._entries[digest].handle == handle:
+                return digest
+        return ""
 
     def abort_fetch(self, expected_digest: str) -> None:
         """Give up on an in-flight fetch: discard the temp bytes, drop tracking."""
-        if expected_digest in self._entries:
-            entry: CacheEntry = self._entries[expected_digest]
-            if entry.handle != "":
-                self.store.abort(entry.handle)
+        if self.state_of(expected_digest) == CACHE_DOWNLOADING:
+            self.store.abort(self._entries[expected_digest].handle)
             del self._entries[expected_digest]
 
     def finish_fetch(self, expected_digest: str) -> str:
-        """Verify the accumulated bytes hash to `expected_digest`, enforce
-        quota against the final size, then commit atomically (temp -> final,
+        """Verify the accumulated bytes hash to `expected_digest`, then
+        commit atomically (temp -> final,
         via `Store.commit`, the in-process equivalent of write-to-temp-then-
         atomic-rename). On a digest mismatch the entry is marked `ERROR`, the
         temp bytes are discarded, and `DIGEST_FAILED` is raised: the caller
         must not retry on the same node without a fresh fetch (common.md §4.2)."""
-        if expected_digest not in self._entries:
+        if self.state_of(expected_digest) != CACHE_DOWNLOADING:
             raise ValueError("LEASE_STALE/task.terminal: no fetch in progress for " + expected_digest)
-        entry: CacheEntry = self._entries[expected_digest]
-        handle: str = entry.handle
+        handle: str = self._entries[expected_digest].handle
         data: list[int] = self.store.read_temp(handle)
         actual: str = _sha256.sha256_hex(data)
         if actual != expected_digest:
-            entry.state = CACHE_ERROR
+            self._entries[expected_digest].state = CACHE_ERROR
             self.store.abort(handle)
-            entry.handle = ""
+            self._entries[expected_digest].handle = ""
             raise ValueError("DIGEST_FAILED/weights: expected " + expected_digest + " got " + actual)
         byte_len: int = len(data)
-        self._enforce_quota(byte_len, expected_digest)
         self.store.commit(handle, expected_digest)
-        entry.handle = ""
-        entry.byte_len = byte_len
-        entry.state = CACHE_COLD
-        entry.last_access_ms = self._tick()
+        self._entries[expected_digest].handle = ""
+        self._entries[expected_digest].byte_len = byte_len
+        self._entries[expected_digest].state = CACHE_COLD
+        self._entries[expected_digest].last_access_ms = self._tick()
         return expected_digest
 
     # ------------------------------------------------------------------ one-shot put/get
@@ -192,8 +228,12 @@ class ModelCache:
             self._entries[digest].last_access_ms = self._tick()
             return digest
         handle: str = self.begin_fetch(digest)
-        self.write_chunk(handle, data)
-        return self.finish_fetch(digest)
+        try:
+            self.write_chunk(handle, data)
+            return self.finish_fetch(digest)
+        except:
+            self.abort_fetch(digest)
+            raise
 
     def get(self, digest: str) -> list[int]:
         state: str = self.state_of(digest)
@@ -236,8 +276,7 @@ class ModelCache:
         than invent a different one for the same idea at a smaller scope."""
         candidates: list[str] = []
         for d in self._entries:
-            e: CacheEntry = self._entries[d]
-            if e.state == CACHE_COLD and not e.is_pinned():
+            if self._entries[d].state == CACHE_COLD and self._entries[d].pin_count <= 0:
                 candidates.append(d)
         n: int = len(candidates)
         i: int = 1
@@ -256,25 +295,35 @@ class ModelCache:
         """Evict one entry right now. Raises `RESOURCE_BUSY` if it is pinned."""
         if digest not in self._entries:
             return
-        entry: CacheEntry = self._entries[digest]
-        if entry.is_pinned():
-            raise ValueError("RESOURCE_BUSY/model.pinned: " + digest + " has " + str(entry.pin_count) + " active lease(s)")
-        entry.state = CACHE_EVICTING
-        if entry.state == CACHE_EVICTING and entry.handle == "":
+        if self._entries[digest].pin_count > 0:
+            raise ValueError("RESOURCE_BUSY/model.pinned: " + digest + " has " + str(self._entries[digest].pin_count) + " active lease(s)")
+        if self._entries[digest].state == CACHE_DOWNLOADING:
+            self.abort_fetch(digest)
+            return
+        if self._entries[digest].state == CACHE_COLD:
             self.store.remove(digest)
         del self._entries[digest]
 
-    def _enforce_quota(self, incoming_bytes: int, keep_digest: str) -> None:
-        """Evict LRU-unpinned entries (never `keep_digest` itself, which has
-        not committed yet) until `incoming_bytes` fits under quota, or raise
-        `NO_CAPACITY` if nothing more can be evicted."""
-        while self.total_bytes() + incoming_bytes > self.quota_bytes:
-            candidates: list[str] = self.evict_candidates()
-            victim: str = ""
-            for c in candidates:
-                if c != keep_digest:
-                    victim = c
-                    break
+    def _pick_victim(self) -> str:
+        """The oldest unpinned, `COLD` entry, or ""
+        if none exists. Split out of `_enforce_quota` because that function
+        raises, and a function that raises cannot also own a list rebound on
+        every loop iteration (`candidates` here)."""
+        candidates: list[str] = self.evict_candidates()
+        if len(candidates) > 0:
+            return candidates[0]
+        return ""
+
+    def _enforce_quota(self, incoming_bytes: int) -> None:
+        """Reject impossible writes before evicting any committed object."""
+        remaining: int = self.quota_bytes - self.pending_bytes()
+        for digest in self._entries:
+            if self._entries[digest].state == CACHE_COLD and self._entries[digest].pin_count > 0:
+                remaining = remaining - self._entries[digest].byte_len
+        if incoming_bytes > remaining:
+            raise ValueError("NO_CAPACITY/mem.reserve: fetch exceeds available quota")
+        while self.total_bytes() > self.quota_bytes - self.pending_bytes() - incoming_bytes:
+            victim: str = self._pick_victim()
             if victim == "":
                 raise ValueError("NO_CAPACITY/mem.reserve: quota_bytes=" + str(self.quota_bytes) + " cannot fit " + str(incoming_bytes) + " more bytes; no unpinned entry left to evict")
             self.evict(victim)

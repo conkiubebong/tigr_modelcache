@@ -1,0 +1,121 @@
+"""Native store for one cache owner and a private, dedicated directory.
+
+Select modelcache-linux for Linux builds. Windows uses the default adapter.
+"""
+
+#if feature("modelcache-linux")
+import tigrfs_linux as disk
+#else
+import tigrfs_windows as disk
+#endif
+
+import sha256
+from tigrfs.types import FILE_REGULAR, DirEntry, WalkEntry
+from tigr_modelcache.layout import is_valid_digest, object_path, objects_dir, tmp_dir
+from tigr_modelcache.store import Store
+
+#if feature("modelcache-linux")
+_WINDOWS_PATHS: bool = False
+#else
+_WINDOWS_PATHS: bool = True
+#endif
+
+
+class FsStore(Store):
+    root: str
+    max_object_bytes: int
+    _temps: dict[str, int]
+
+    def __init__(self, root: str, max_object_bytes: int) -> None:
+        if root == "" or max_object_bytes < 0:
+            raise ValueError("MALFORMED/field.missing: cache root and non-negative limit required")
+        self.root = disk.absolute(root)
+        self.max_object_bytes = max_object_bytes
+        self._temps = {}
+        disk.create_dir_all(self._temp_dir())
+        disk.create_dir_all(self._objects_dir())
+        self._clean_partials()
+
+    def _temp_dir(self) -> str:
+        return tmp_dir(self.root, _WINDOWS_PATHS)
+
+    def _objects_dir(self) -> str:
+        return objects_dir(self.root, _WINDOWS_PATHS)
+
+    def _object_path(self, digest: str) -> str:
+        return object_path(self.root, digest, _WINDOWS_PATHS)
+
+    def _clean_partials(self) -> None:
+        directory: str = self._temp_dir()
+        entries: list[DirEntry] = disk.read_dir(directory)
+        for entry in entries:
+            if entry.kind == FILE_REGULAR and entry.name.startswith("fetch-"):
+                disk.remove_file(disk.path_join(directory, entry.name))
+
+    def digests(self) -> list[str]:
+        result: list[str] = []
+        entries: list[WalkEntry] = disk.walk(self._objects_dir(), 3)
+        for entry in entries:
+            if entry.error != "":
+                raise ValueError("RESOURCE_CLOSED/model.storage: " + entry.error)
+            if entry.depth == 3 and entry.kind == FILE_REGULAR and is_valid_digest(entry.name):
+                if entry.path == self._object_path(entry.name):
+                    result.append(entry.name)
+        return result
+
+    def begin(self) -> str:
+        path: str = disk.make_temp_file(self._temp_dir(), "fetch-")
+        self._temps[path] = 0
+        return path
+
+    def write(self, handle: str, chunk: list[int]) -> None:
+        if len(chunk) > self.max_object_bytes - self.size_of_temp(handle):
+            raise ValueError("NO_CAPACITY/mem.reserve: object exceeds store limit")
+        disk.append_file(handle, chunk)
+        self._temps[handle] = self._temps[handle] + len(chunk)
+
+    def size_of_temp(self, handle: str) -> int:
+        if handle not in self._temps:
+            raise ValueError("RESOURCE_CLOSED/buffer.closed: no such temp handle")
+        return self._temps[handle]
+
+    def _read_bounded(self, path: str, size: int) -> list[int]:
+        if size > self.max_object_bytes:
+            raise ValueError("NO_CAPACITY/mem.reserve: object exceeds store limit")
+        data: list[int] = disk.read_range(path, 0, size)
+        if len(data) != size or disk.file_size(path) != size:
+            raise ValueError("DIGEST_FAILED/weights: cache file changed during read")
+        return data
+
+    def read_temp(self, handle: str) -> list[int]:
+        return self._read_bounded(handle, self.size_of_temp(handle))
+
+    def commit(self, handle: str, digest: str) -> None:
+        self.size_of_temp(handle)
+        destination: str = self._object_path(digest)
+        if disk.is_file(destination):
+            self.abort(handle)
+            return
+        disk.create_dir_all(disk.path_dir(destination))
+        disk.rename_path(handle, destination)
+        del self._temps[handle]
+
+    def abort(self, handle: str) -> None:
+        if handle in self._temps:
+            disk.remove_file(handle)
+            del self._temps[handle]
+
+    def exists(self, digest: str) -> bool:
+        return disk.is_file(self._object_path(digest))
+
+    def size(self, digest: str) -> int:
+        return disk.file_size(self._object_path(digest))
+
+    def read(self, digest: str) -> list[int]:
+        data: list[int] = self._read_bounded(self._object_path(digest), self.size(digest))
+        if sha256.sha256_hex(data) != digest:
+            raise ValueError("DIGEST_FAILED/weights: cache object does not match " + digest)
+        return data
+
+    def remove(self, digest: str) -> None:
+        disk.remove_file(self._object_path(digest))

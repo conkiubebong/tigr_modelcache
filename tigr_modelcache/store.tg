@@ -21,11 +21,8 @@ rest of the ecosystem):
     size(digest: str) -> int
     remove(digest: str) -> None           delete a committed object
 
-`MemStore` below implements this purely in process memory, so `ModelCache`'s
-put/get/quota/pin/eviction logic can be exercised with `daomai run` without
-any native file I/O. A real disk-backed `Store` (`fsstore.tg`, built on the
-real tigr_fs API) implements the same contract; see that file's docstring for
-why it is not exercised by this task's test suite.
+`MemStore` can be exercised with `daomai run`. `FsStore` implements the same
+contract for native Windows and Linux using the shipped tigr_fs I/O APIs.
 """
 
 
@@ -38,6 +35,10 @@ class Store:
 
     def begin(self) -> str:
         raise NotImplementedError("Store.begin")
+
+    def digests(self) -> list[str]:
+        """Return committed digests available when a cache is opened."""
+        return []
 
     def write(self, handle: str, chunk: list[int]) -> None:
         raise NotImplementedError("Store.write")
@@ -83,12 +84,17 @@ class MemStore(Store):
         self._temp[handle] = []
         return handle
 
+    def digests(self) -> list[str]:
+        result: list[str] = []
+        for digest in self._data:
+            result.append(digest)
+        return result
+
     def write(self, handle: str, chunk: list[int]) -> None:
         if handle not in self._temp:
             raise ValueError("RESOURCE_CLOSED/buffer.closed: no such temp handle: " + handle)
-        buf: list[int] = self._temp[handle]
         for b in chunk:
-            buf.append(b)
+            self._temp[handle].append(b)
 
     def size_of_temp(self, handle: str) -> int:
         if handle not in self._temp:
@@ -98,13 +104,18 @@ class MemStore(Store):
     def read_temp(self, handle: str) -> list[int]:
         if handle not in self._temp:
             raise ValueError("RESOURCE_CLOSED/buffer.closed: no such temp handle: " + handle)
-        return self._temp[handle]
+        out: list[int] = []
+        n: int = len(self._temp[handle])
+        i: int = 0
+        while i < n:
+            out.append(self._temp[handle][i])
+            i = i + 1
+        return out
 
     def commit(self, handle: str, digest: str) -> None:
         if handle not in self._temp:
             raise ValueError("RESOURCE_CLOSED/buffer.closed: no such temp handle: " + handle)
-        data: list[int] = self._temp[handle]
-        del self._temp[handle]
+        data: list[int] = self._temp.pop(handle)
         if digest not in self._data:
             self._data[digest] = data
 
@@ -118,7 +129,13 @@ class MemStore(Store):
     def read(self, digest: str) -> list[int]:
         if digest not in self._data:
             raise ValueError("DIGEST_FAILED/unknown_artifact: " + digest)
-        return self._data[digest]
+        out: list[int] = []
+        n: int = len(self._data[digest])
+        i: int = 0
+        while i < n:
+            out.append(self._data[digest][i])
+            i = i + 1
+        return out
 
     def size(self, digest: str) -> int:
         if digest not in self._data:

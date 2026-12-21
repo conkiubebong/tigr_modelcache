@@ -16,11 +16,8 @@ searches first.
 
 **Not vendored**, and why: `tigrfs_windows.tg` / `tigrfs_linux.tg` (the real
 disk-I/O adapters) and their dependency `tigr_win32` are not copied here.
-`tigrfs_windows.tg`'s own docstring: "Native builds only: `daomai build`;
-`daomai run` cannot call kernel32." Vendoring them would not make them
-runnable under `daomai run`, and pulling in `tigr_win32` as well was judged
-out of scope for this task (see README.md "Gaps"). `tigr_modelcache` does
-not call either adapter.
+The optional native `FsStore` resolves these modules from external checkout
+paths. See the README for target-specific commands and tested revisions.
 
 No file here was edited; this is a byte-for-byte copy taken on 2026-12-21.
 If `tigr_sha256` or `tigr_fs` publish a real release, re-vendoring (or, once

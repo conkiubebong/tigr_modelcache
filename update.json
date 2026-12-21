@@ -1,0 +1,12 @@
+{
+  "name": "tigr_modelcache",
+  "description": "Local content-addressed artifact cache with in-flight quotas, leases, and LRU eviction.",
+  "summary": "Digest-addressed in-memory and native disk stores for local artifacts.",
+  "domain": "math-data",
+  "use_when": "Cache model files by digest with quota, pending fetches, and pin-aware eviction.",
+  "keywords": ["artifact", "cache", "model", "disk", "quota"],
+  "imports": ["tigr_modelcache"],
+  "latest": "",
+  "versions": {},
+  "verified_targets": []
+}

@@ -70,7 +70,11 @@ def test_get_absent_raises() -> None:
 
 def test_resumable_fetch_in_chunks() -> None:
     cache = ModelCache(MemStore(), 1 << 20)
-    data: list[int] = list(range(0, 200))
+    data: list[int] = []
+    i: int = 0
+    while i < 200:
+        data.append(i)
+        i = i + 1
     digest: str = sha256.sha256_hex(data)
     handle: str = cache.begin_fetch(digest)
     check_str("mid-fetch state is DOWNLOADING", cache.state_of(digest), CACHE_DOWNLOADING)
@@ -79,9 +83,12 @@ def test_resumable_fetch_in_chunks() -> None:
         cache.get(digest)
 
     expect_raises("get during DOWNLOADING raises", do_get_mid_fetch)
-    cache.write_chunk(handle, data[0:50])
-    cache.write_chunk(handle, data[50:120])
-    cache.write_chunk(handle, data[120:200])
+    chunk1: list[int] = data[0:50]
+    chunk2: list[int] = data[50:120]
+    chunk3: list[int] = data[120:200]
+    cache.write_chunk(handle, chunk1)
+    cache.write_chunk(handle, chunk2)
+    cache.write_chunk(handle, chunk3)
     got: str = cache.finish_fetch(digest)
     check_str("finish_fetch returns the digest", got, digest)
     check_str("state after finish_fetch is COLD", cache.state_of(digest), CACHE_COLD)
@@ -154,6 +161,34 @@ def test_quota_raises_when_nothing_evictable() -> None:
         cache.put([2] * 10)
 
     expect_raises("no capacity when the only entry is pinned", do_put_over_quota)
+    check_int("failed one-shot put releases pending bytes", cache.pending_bytes(), 0)
+
+
+def test_pending_quota_and_single_writer() -> None:
+    cache = ModelCache(MemStore(), 5)
+    data: list[int] = [1, 2, 3, 4]
+    digest: str = sha256.sha256_hex(data)
+    handle: str = cache.begin_fetch(digest)
+    cache.write_chunk(handle, data)
+
+    def duplicate() -> None:
+        cache.begin_fetch(digest)
+
+    expect_raises("duplicate fetch cannot replace its writer", duplicate)
+    check_int("first fetch retains its reservation", cache.pending_bytes(), 4)
+    other: str = "a" * 64
+    other_handle: str = cache.begin_fetch(other)
+
+    def over_quota() -> None:
+        cache.write_chunk(other_handle, [5, 6])
+
+    expect_raises("combined partial bytes respect quota", over_quota)
+    check_int("rejected chunk does not enlarge reservation", cache.pending_bytes(), 4)
+    cache.abort_fetch(other)
+    cache.finish_fetch(digest)
+    cache.abort_fetch(digest)
+    check_bool("abort preserves committed object", cache.contains(digest), True)
+    check_int("commit releases the reservation", cache.pending_bytes(), 0)
 
 
 def run() -> None:
@@ -165,12 +200,14 @@ def run() -> None:
     test_pin_blocks_eviction_refcount()
     test_quota_evicts_lru_unpinned()
     test_quota_raises_when_nothing_evictable()
+    test_pending_quota_and_single_writer()
     if len(_failures) == 0:
         print("ALL TESTS PASSED")
     else:
         for f in _failures:
             print("FAIL: " + f)
         print(str(len(_failures)) + " failure(s)")
+        raise ValueError("cache tests failed")
 
 
 run()

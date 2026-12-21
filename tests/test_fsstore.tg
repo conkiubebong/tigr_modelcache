@@ -1,0 +1,71 @@
+"""Run the native cache with actual disk files in a unique temporary root."""
+
+#if feature("modelcache-linux")
+import tigrfs_linux as disk
+#else
+import tigrfs_windows as disk
+#endif
+
+import sha256
+from tigr_modelcache import ModelCache
+from tigr_modelcache.fsstore import FsStore
+
+
+def check(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def seed(root: str, digest: str, data: list[int]) -> str:
+    cache = ModelCache(FsStore(root, 16), 16)
+    cache.put(data)
+    handle: str = cache.begin_fetch(digest)
+    cache.write_chunk(handle, [5])
+    check(disk.is_file(handle), "partial file was not written")
+    check(not cache.contains(digest), "partial was published")
+    return handle
+
+
+def verify(root: str, abandoned: str, digest: str, data: list[int]) -> None:
+    cache = ModelCache(FsStore(root, 16), 16)
+    check(not disk.exists(abandoned), "abandoned partial survived restart")
+    check(cache.get(digest) == data, "committed artifact did not survive restart")
+    check(cache.total_bytes() == len(data), "restored size was not counted")
+    cache.pin(digest)
+    other: str = cache.put([9] * 8)
+    cache.put([8] * 8)
+    check(cache.contains(digest), "pinned object was evicted")
+    check(not cache.contains(other), "unpinned object should be evicted")
+    cache.unpin(digest)
+    path: str = disk.path_join(root, "objects")
+    path = disk.path_join(path, digest[0:2])
+    path = disk.path_join(path, digest[2:4])
+    path = disk.path_join(path, digest)
+    disk.write_file(path, [9])
+    rejected: bool = False
+    try:
+        cache.get(digest)
+    except ValueError:
+        rejected = True
+    check(rejected, "corrupt artifact was returned")
+    cache.evict(digest)
+    check(not disk.exists(path), "corrupt artifact could not be removed")
+    check(cache.put(data) == digest, "correct artifact could not be restored")
+    check(cache.get(digest) == data, "restored artifact was incorrect")
+    empty: list[int] = []
+    empty_digest: str = cache.put(empty)
+    check(cache.get(empty_digest) == empty, "empty artifact did not round trip")
+
+
+def run() -> None:
+    root: str = disk.make_temp_dir("", "tigr-modelcache-")
+    data: list[int] = [1, 2, 3, 4]
+    digest: str = sha256.sha256_hex(data)
+    other: str = "a" * 64
+    abandoned: str = seed(root, other, data)
+    verify(root, abandoned, digest, data)
+    disk.remove_all(root)
+    print("DISK CACHE TESTS PASSED")
+
+
+run()
