@@ -15,11 +15,11 @@ Layout, rooted at a cache directory `root`:
 The two-level fan-out (`objects/aa/bb/<digest>`) keeps any one directory from
 holding more than ~1/65536th of the cache, which matters on filesystems with
 slow large-directory listing. Uses the real `tigrfs.path` join/clean rules
-(vendored from tigr_fs v0.2.3, see module/tigrfs/) so the same path text comes
+(vendored from tigr_fs v0.2.3, see module/VENDORED.md) so the same path text comes
 out on Windows and Linux builds.
 """
 
-from tigrfs.path import join, clean
+from ._path import join, clean
 
 # Default flavour for path text. Pass w=False for Unix-style joins; the
 # digest-naming rules below do not otherwise depend on the platform.

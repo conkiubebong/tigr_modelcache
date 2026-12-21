@@ -12,7 +12,7 @@ searches first.
 |---|---|---|---|---|
 | `module/sha2/` | `E:\github\tigr_sha256\sha2\` | v0.4.0 | `__init__.tg`, `_core256.tg`, `_core512.tg`, `_hasher.tg` | `sha256`'s own package imports all four (streaming `Hasher`, both SHA-2 widths) |
 | `module/sha256/` | `E:\github\tigr_sha256\sha256\` | v0.4.0 | `__init__.tg`, `LICENSE-MIT`, `LICENSE-APACHE` | the public import name this task uses (`sha256.sha256_hex`) |
-| `module/tigrfs/` | `E:\github\tigr_fs\tigrfs\` | v0.2.3 | `path.tg`, `types.tg`, `LICENSE-MIT`, `LICENSE-APACHE` | the pure, no-OS-call part of `tigr_fs`, used only for path text (`join`, `clean`) in `tigr_modelcache/layout.tg`. `walk.tg` and `rustpath.tg` are not vendored: nothing here calls them. |
+| `module/tigrfs/` | `E:\github\tigr_fs\tigrfs\` | v0.2.3 | `types.tg`, `LICENSE-MIT`, `LICENSE-APACHE` | the pure, no-OS-call part of `tigr_fs`, used for native adapter type declarations. The unchanged path helpers live at `tigr_modelcache/_path.tg` so installed consumers resolve them within the package. `walk.tg` and `rustpath.tg` are not vendored: nothing here calls them. |
 
 **Not vendored**, and why: `tigrfs_windows.tg` / `tigrfs_linux.tg` (the real
 disk-I/O adapters) and their dependency `tigr_win32` are not copied here.

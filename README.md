@@ -1,11 +1,15 @@
 # tigr_modelcache
 
-**Status: local draft, not published.** This repository was created locally
-for task F07 (TigrAI/TANN blueprint wave P1) because no `tigr_modelcache`
-module exists anywhere in the ecosystem (confirmed absent in
-`TigrClusterAI/work/discovery/P01-ecosystem.md`). It has not been pushed to
-GitHub, no release exists, and `daomai install` was not run against it. See
-`TigrClusterAI/work/discovery/F07-modelcache.md` for the full task report.
+## Package install
+
+```sh
+daomai install tigr_sha256-0.4.0 tigr_modelcache-0.1.0
+```
+
+Use DaoMai 0.2.36 for the verified source and native x64 smoke checks. Set
+DAOMAI_GITHUB_AUTH to a GitHub Authorization header for the private packages.
+
+Optional adapters use the explicitly documented sibling source checkouts.
 
 Generic content-addressed local cache: put/get by sha256 digest, atomic
 resumable fetch (write-to-temp-then-atomic-commit), quota enforcement,
@@ -17,7 +21,7 @@ descriptor not TANN semantics".
 ## Install
 
 For local development, DaoMai resolves the package from this checkout and
-its vendored SHA-256 and filesystem path helpers from `module/`. The native
+its vendored SHA-256 from `module/`. The native
 disk adapter additionally uses the sibling checkouts listed below.
 
 ## Quick start
