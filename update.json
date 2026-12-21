@@ -4,9 +4,31 @@
   "summary": "Digest-addressed in-memory and native disk stores for local artifacts.",
   "domain": "math-data",
   "use_when": "Cache model files by digest with quota, pending fetches, and pin-aware eviction.",
-  "keywords": ["artifact", "cache", "model", "disk", "quota"],
-  "imports": ["tigr_modelcache"],
-  "latest": "",
-  "versions": {},
-  "verified_targets": []
+  "keywords": [
+    "artifact",
+    "cache",
+    "model",
+    "disk",
+    "quota"
+  ],
+  "imports": [
+    "tigr_modelcache"
+  ],
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_modelcache/releases/download/v0.1.0/tigr_modelcache-v0.1.0.zip",
+      "sha256": "8d3e538bf506cc3e78c8af61abe177452270c0d2a5f4573477a1b4dd9d6d0ed1",
+      "date": "2026-12-21",
+      "dependencies": {
+        "tigr_sha256": "v0.4.0"
+      },
+      "toolchain": "DaoMai 0.2.36",
+      "baseline_commit": "531205aecf8f0b824f02912c614e87001c1b8e03"
+    }
+  },
+  "verified_targets": [
+    "windows-x64",
+    "linux-x64"
+  ]
 }
