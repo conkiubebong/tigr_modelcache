@@ -1,0 +1,62 @@
+"""On-disk layout for a content-addressed model cache.
+
+Not part of the frozen contract (contracts/v1/wire.md only fixes the *wire*
+shape of `ArtifactKey`/`CacheState`, not any module's disk layout). This file
+exists so a real `tigrfs`-backed `Store` (see `fsstore.tg`) and tests agree on
+where a digest lives.
+
+Layout, rooted at a cache directory `root`:
+
+    root/objects/<d[0:2]>/<d[2:4]>/<d>      committed object, named by its
+                                             full 64-hex-char sha256 digest
+    root/tmp/<handle>                        in-progress temp file before the
+                                             atomic rename that commits it
+
+The two-level fan-out (`objects/aa/bb/<digest>`) keeps any one directory from
+holding more than ~1/65536th of the cache, which matters on filesystems with
+slow large-directory listing. Uses the real `tigrfs.path` join/clean rules
+(vendored from tigr_fs v0.2.3, see module/tigrfs/) so the same path text comes
+out on Windows and Linux builds.
+"""
+
+from tigrfs.path import join, clean
+
+# Default flavour for path text. Pass w=False for Unix-style joins; the
+# digest-naming rules below do not otherwise depend on the platform.
+DEFAULT_WINDOWS: bool = True
+
+
+def is_valid_digest(digest: str) -> bool:
+    """common.md Digest: exactly 64 lowercase hex characters."""
+    if len(digest) != 64:
+        return False
+    for i in range(64):
+        c: str = digest[i]
+        if not ((c >= "0" and c <= "9") or (c >= "a" and c <= "f")):
+            return False
+    return True
+
+
+def objects_dir(root: str, w: bool = DEFAULT_WINDOWS) -> str:
+    return join(root, "objects", w)
+
+
+def object_dir_for(root: str, digest: str, w: bool = DEFAULT_WINDOWS) -> str:
+    """The two-level fan-out directory that holds `digest`'s object file."""
+    base: str = objects_dir(root, w)
+    base = join(base, digest[0:2], w)
+    return join(base, digest[2:4], w)
+
+
+def object_path(root: str, digest: str, w: bool = DEFAULT_WINDOWS) -> str:
+    if not is_valid_digest(digest):
+        raise ValueError("MALFORMED/field.missing: not a sha256 digest: " + digest)
+    return join(object_dir_for(root, digest, w), digest, w)
+
+
+def tmp_dir(root: str, w: bool = DEFAULT_WINDOWS) -> str:
+    return join(root, "tmp", w)
+
+
+def tmp_path(root: str, handle: str, w: bool = DEFAULT_WINDOWS) -> str:
+    return join(tmp_dir(root, w), handle, w)

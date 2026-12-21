@@ -1,0 +1,176 @@
+"""tigr_modelcache tests. Run with `daomai run tests/test_cache.tg` from the
+module root (so the project-local `module/` search path resolves `sha256`
+and the package root resolves `tigr_modelcache`)."""
+
+import sha256
+from tigr_modelcache import ModelCache, MemStore, CACHE_ABSENT, CACHE_COLD, CACHE_DOWNLOADING
+
+_failures: list[str] = []
+
+
+def check_str(name: str, got: str, want: str) -> None:
+    if got != want:
+        _failures.append(name + ": got " + got + " want " + want)
+
+
+def check_int(name: str, got: int, want: int) -> None:
+    if got != want:
+        _failures.append(name + ": got " + str(got) + " want " + str(want))
+
+
+def check_bool(name: str, got: bool, want: bool) -> None:
+    if got != want:
+        _failures.append(name + ": got " + str(got) + " want " + str(want))
+
+
+def check_list_int(name: str, got: list[int], want: list[int]) -> None:
+    if got != want:
+        _failures.append(name + ": got " + str(got) + " want " + str(want))
+
+
+def expect_raises(name: str, fn) -> None:
+    raised: bool = False
+    try:
+        fn()
+    except ValueError:
+        raised = True
+    if not raised:
+        _failures.append(name + ": expected ValueError, none raised")
+
+
+def test_put_get_roundtrip() -> None:
+    cache = ModelCache(MemStore(), 1 << 20)
+    data: list[int] = [1, 2, 3, 4, 5]
+    digest: str = cache.put(data)
+    check_str("digest matches sha256", digest, sha256.sha256_hex(data))
+    check_str("state after put is COLD", cache.state_of(digest), CACHE_COLD)
+    check_list_int("get returns the same bytes", cache.get(digest), data)
+    check_bool("contains() is true", cache.contains(digest), True)
+    check_int("stats.total_bytes", cache.stats().total_bytes, len(data))
+
+
+def test_dedup_put_is_idempotent() -> None:
+    cache = ModelCache(MemStore(), 1 << 20)
+    data: list[int] = [9, 9, 9]
+    d1: str = cache.put(data)
+    d2: str = cache.put(data)
+    check_str("same digest both times", d1, d2)
+    check_int("only one entry after dedup put", cache.stats().entry_count, 1)
+
+
+def test_get_absent_raises() -> None:
+    cache = ModelCache(MemStore(), 1 << 20)
+    check_str("absent state is ABSENT", cache.state_of("0" * 64), CACHE_ABSENT)
+
+    def do_get() -> None:
+        cache.get("0" * 64)
+
+    expect_raises("get on absent digest raises", do_get)
+
+
+def test_resumable_fetch_in_chunks() -> None:
+    cache = ModelCache(MemStore(), 1 << 20)
+    data: list[int] = list(range(0, 200))
+    digest: str = sha256.sha256_hex(data)
+    handle: str = cache.begin_fetch(digest)
+    check_str("mid-fetch state is DOWNLOADING", cache.state_of(digest), CACHE_DOWNLOADING)
+
+    def do_get_mid_fetch() -> None:
+        cache.get(digest)
+
+    expect_raises("get during DOWNLOADING raises", do_get_mid_fetch)
+    cache.write_chunk(handle, data[0:50])
+    cache.write_chunk(handle, data[50:120])
+    cache.write_chunk(handle, data[120:200])
+    got: str = cache.finish_fetch(digest)
+    check_str("finish_fetch returns the digest", got, digest)
+    check_str("state after finish_fetch is COLD", cache.state_of(digest), CACHE_COLD)
+    check_list_int("get returns the reassembled bytes", cache.get(digest), data)
+
+
+def test_digest_mismatch_marks_error_and_raises() -> None:
+    cache = ModelCache(MemStore(), 1 << 20)
+    wrong_digest: str = "a" * 64
+    handle: str = cache.begin_fetch(wrong_digest)
+    cache.write_chunk(handle, [1, 2, 3])
+
+    def do_finish() -> None:
+        cache.finish_fetch(wrong_digest)
+
+    expect_raises("mismatched digest raises DIGEST_FAILED", do_finish)
+    check_str("state after mismatch is ERROR", cache.state_of(wrong_digest), "ERROR")
+
+    def do_get_after_error() -> None:
+        cache.get(wrong_digest)
+
+    expect_raises("get after ERROR raises too", do_get_after_error)
+
+
+def test_pin_blocks_eviction_refcount() -> None:
+    cache = ModelCache(MemStore(), 1 << 20)
+    d1: str = cache.put([1] * 10)
+    d2: str = cache.put([2] * 10)
+    cache.pin(d1)
+    cache.pin(d1)
+    check_int("refcount after two pins", cache.refcount(d1), 2)
+    candidates: list[str] = cache.evict_candidates()
+    check_bool("pinned entry is not a candidate", d1 in candidates, False)
+    check_bool("unpinned entry is a candidate", d2 in candidates, True)
+
+    def do_evict_pinned() -> None:
+        cache.evict(d1)
+
+    expect_raises("evicting a pinned entry raises RESOURCE_BUSY", do_evict_pinned)
+    cache.unpin(d1)
+    check_int("refcount after one unpin", cache.refcount(d1), 1)
+    cache.unpin(d1)
+    check_int("refcount after both unpins", cache.refcount(d1), 0)
+    check_bool("now unpinned entry is a candidate", d1 in cache.evict_candidates(), True)
+
+    def do_double_unpin() -> None:
+        cache.unpin(d1)
+
+    expect_raises("double unpin raises", do_double_unpin)
+
+
+def test_quota_evicts_lru_unpinned() -> None:
+    cache = ModelCache(MemStore(), 25)
+    d1: str = cache.put([1] * 10)  # oldest
+    d2: str = cache.put([2] * 10)  # middle
+    cache.pin(d2)  # pinned: must survive eviction pressure
+    d3: str = cache.put([3] * 10)  # newest; total would be 30 > 25, must evict d1
+    check_bool("d1 (oldest, unpinned) was evicted", cache.contains(d1), False)
+    check_bool("d2 (pinned) survived", cache.contains(d2), True)
+    check_bool("d3 (just inserted) is present", cache.contains(d3), True)
+    check_bool("total_bytes stays within quota", cache.stats().total_bytes <= 25, True)
+
+
+def test_quota_raises_when_nothing_evictable() -> None:
+    cache = ModelCache(MemStore(), 10)
+    d1: str = cache.put([1] * 10)
+    cache.pin(d1)
+
+    def do_put_over_quota() -> None:
+        cache.put([2] * 10)
+
+    expect_raises("no capacity when the only entry is pinned", do_put_over_quota)
+
+
+def run() -> None:
+    test_put_get_roundtrip()
+    test_dedup_put_is_idempotent()
+    test_get_absent_raises()
+    test_resumable_fetch_in_chunks()
+    test_digest_mismatch_marks_error_and_raises()
+    test_pin_blocks_eviction_refcount()
+    test_quota_evicts_lru_unpinned()
+    test_quota_raises_when_nothing_evictable()
+    if len(_failures) == 0:
+        print("ALL TESTS PASSED")
+    else:
+        for f in _failures:
+            print("FAIL: " + f)
+        print(str(len(_failures)) + " failure(s)")
+
+
+run()

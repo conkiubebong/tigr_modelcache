@@ -1,0 +1,27 @@
+"""tigr_modelcache: generic content-addressed local cache (put/get by sha256
+digest, atomic resumable fetch, quota, pin/refcount, LRU eviction).
+
+See docs/05-ecosystem.md's modelcache row and README.md for scope and the
+mapping to contracts/v1/wire.md's `CacheState`.
+
+    from tigr_modelcache import ModelCache, MemStore
+    cache = ModelCache(MemStore(), quota_bytes=1 << 20)
+    digest = cache.put([1, 2, 3])
+    data = cache.get(digest)
+"""
+
+from tigr_modelcache.cache import (
+    ModelCache,
+    CacheEntry,
+    CacheStats,
+    CACHE_ABSENT,
+    CACHE_DOWNLOADING,
+    CACHE_COLD,
+    CACHE_EVICTING,
+    CACHE_ERROR,
+    CACHE_LOADING,
+    CACHE_WARM,
+    CACHE_HOT,
+)
+from tigr_modelcache.store import MemStore
+from tigr_modelcache.layout import is_valid_digest, object_path, tmp_path

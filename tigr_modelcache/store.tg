@@ -1,0 +1,130 @@
+"""The `Store` contract and its in-memory implementation.
+
+A `Store` is any object with these methods (duck-typed: Tigr has no formal
+interface/protocol construct, so this is a documented convention, same as the
+rest of the ecosystem):
+
+    begin() -> str                       open a new temp handle, empty
+    write(handle: str, chunk: list[int]) -> None    append bytes to the temp handle
+    size_of_temp(handle: str) -> int     bytes written to the temp handle so far
+    read_temp(handle: str) -> list[int]  bytes written to the temp handle so far
+    commit(handle: str, digest: str) -> None
+        Atomically make the temp handle's bytes durable under `digest` and
+        discard the handle, in one step indivisible from the caller's view
+        (matching docs/01's "write to temp, verify, atomic rename" pattern).
+        Committing a digest that already exists is a no-op that still
+        discards the handle (dedup: two fetches of the same content never
+        conflict).
+    abort(handle: str) -> None            discard the temp handle without committing
+    exists(digest: str) -> bool
+    read(digest: str) -> list[int]
+    size(digest: str) -> int
+    remove(digest: str) -> None           delete a committed object
+
+`MemStore` below implements this purely in process memory, so `ModelCache`'s
+put/get/quota/pin/eviction logic can be exercised with `daomai run` without
+any native file I/O. A real disk-backed `Store` (`fsstore.tg`, built on the
+real tigr_fs API) implements the same contract; see that file's docstring for
+why it is not exercised by this task's test suite.
+"""
+
+
+class Store:
+    """Base class giving `ModelCache.store` a concrete type to hold (Tigr
+    has no structural/duck-typed interface for class fields, only for
+    untyped function parameters), so every real implementation extends this
+    and overrides every method. The method contract is in the module
+    docstring above."""
+
+    def begin(self) -> str:
+        raise NotImplementedError("Store.begin")
+
+    def write(self, handle: str, chunk: list[int]) -> None:
+        raise NotImplementedError("Store.write")
+
+    def size_of_temp(self, handle: str) -> int:
+        raise NotImplementedError("Store.size_of_temp")
+
+    def read_temp(self, handle: str) -> list[int]:
+        raise NotImplementedError("Store.read_temp")
+
+    def commit(self, handle: str, digest: str) -> None:
+        raise NotImplementedError("Store.commit")
+
+    def abort(self, handle: str) -> None:
+        raise NotImplementedError("Store.abort")
+
+    def exists(self, digest: str) -> bool:
+        raise NotImplementedError("Store.exists")
+
+    def read(self, digest: str) -> list[int]:
+        raise NotImplementedError("Store.read")
+
+    def size(self, digest: str) -> int:
+        raise NotImplementedError("Store.size")
+
+    def remove(self, digest: str) -> None:
+        raise NotImplementedError("Store.remove")
+
+
+class MemStore(Store):
+    _temp: dict[str, list[int]]
+    _data: dict[str, list[int]]
+    _next_id: int
+
+    def __init__(self) -> None:
+        self._temp = {}
+        self._data = {}
+        self._next_id = 0
+
+    def begin(self) -> str:
+        handle: str = "tmp-" + str(self._next_id)
+        self._next_id = self._next_id + 1
+        self._temp[handle] = []
+        return handle
+
+    def write(self, handle: str, chunk: list[int]) -> None:
+        if handle not in self._temp:
+            raise ValueError("RESOURCE_CLOSED/buffer.closed: no such temp handle: " + handle)
+        buf: list[int] = self._temp[handle]
+        for b in chunk:
+            buf.append(b)
+
+    def size_of_temp(self, handle: str) -> int:
+        if handle not in self._temp:
+            raise ValueError("RESOURCE_CLOSED/buffer.closed: no such temp handle: " + handle)
+        return len(self._temp[handle])
+
+    def read_temp(self, handle: str) -> list[int]:
+        if handle not in self._temp:
+            raise ValueError("RESOURCE_CLOSED/buffer.closed: no such temp handle: " + handle)
+        return self._temp[handle]
+
+    def commit(self, handle: str, digest: str) -> None:
+        if handle not in self._temp:
+            raise ValueError("RESOURCE_CLOSED/buffer.closed: no such temp handle: " + handle)
+        data: list[int] = self._temp[handle]
+        del self._temp[handle]
+        if digest not in self._data:
+            self._data[digest] = data
+
+    def abort(self, handle: str) -> None:
+        if handle in self._temp:
+            del self._temp[handle]
+
+    def exists(self, digest: str) -> bool:
+        return digest in self._data
+
+    def read(self, digest: str) -> list[int]:
+        if digest not in self._data:
+            raise ValueError("DIGEST_FAILED/unknown_artifact: " + digest)
+        return self._data[digest]
+
+    def size(self, digest: str) -> int:
+        if digest not in self._data:
+            raise ValueError("DIGEST_FAILED/unknown_artifact: " + digest)
+        return len(self._data[digest])
+
+    def remove(self, digest: str) -> None:
+        if digest in self._data:
+            del self._data[digest]

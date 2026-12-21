@@ -1,0 +1,280 @@
+"""Generic content-addressed local cache: put/get by digest, atomic
+resumable fetch, quota enforcement, pin/refcount and LRU eviction.
+
+docs/05-ecosystem.md's modelcache row: "generic immutable artifact cache,
+pin/refcount, quota, eviction, atomic fetch ... generic model descriptor not
+TANN semantics". This module stays generic (keyed by a plain sha256 digest,
+not by TANN's `ArtifactKey`); a caller that has an `ArtifactKey` or
+`ModelManifest` (contracts/v1/wire.md §5) passes its `weights_digest` in here.
+
+CacheState: this module only ever sets the five states that
+contracts/v1/wire.md §5.1 assigns to modelcache: `ABSENT` (not tracked here;
+there is simply no entry), `DOWNLOADING`, `COLD`, `EVICTING`, `ERROR`. The
+resident states `LOADING`, `WARM`, `HOT` belong to the worker/scheduler and
+are never produced by this module; they are listed as constants only so a
+caller storing a worker-assigned state in the same field spells it the same
+way `wire.md` does (no invented aliases, matching docs/01's `FETCHING`
+rejection).
+"""
+
+import sha256 as _sha256
+from tigr_modelcache.layout import is_valid_digest
+from tigr_modelcache.store import Store
+
+CACHE_ABSENT: str = "ABSENT"
+CACHE_DOWNLOADING: str = "DOWNLOADING"
+CACHE_COLD: str = "COLD"
+CACHE_EVICTING: str = "EVICTING"
+CACHE_ERROR: str = "ERROR"
+
+# Reserved: never set by this module (see docstring). Listed for callers that
+# store a worker-assigned resident state in the same `state` field.
+CACHE_LOADING: str = "LOADING"
+CACHE_WARM: str = "WARM"
+CACHE_HOT: str = "HOT"
+
+
+class CacheEntry:
+    """One tracked digest. `pin_count` is the active-lease refcount: while
+    it is > 0 the entry is never an eviction candidate, no matter how old."""
+    digest: str
+    byte_len: int
+    state: str
+    pin_count: int
+    last_access_ms: int
+    handle: str  # the Store temp handle while state == DOWNLOADING; "" otherwise
+
+    def __init__(self, digest: str) -> None:
+        self.digest = digest
+        self.byte_len = 0
+        self.state = CACHE_DOWNLOADING
+        self.pin_count = 0
+        self.last_access_ms = 0
+        self.handle = ""
+
+    def is_pinned(self) -> bool:
+        return self.pin_count > 0
+
+
+class CacheStats:
+    total_bytes: int
+    quota_bytes: int
+    entry_count: int
+    pinned_count: int
+
+    def __init__(self, total_bytes: int, quota_bytes: int, entry_count: int, pinned_count: int) -> None:
+        self.total_bytes = total_bytes
+        self.quota_bytes = quota_bytes
+        self.entry_count = entry_count
+        self.pinned_count = pinned_count
+
+
+class ModelCache:
+    """A local cache over one `Store` (see store.tg). `quota_bytes` bounds the
+    sum of committed (`COLD`) object sizes; in-flight downloads do not count
+    against quota until they commit, so quota is enforced against the final
+    size right before the atomic commit, not against partial writes."""
+    store: Store
+    quota_bytes: int
+    _entries: dict[str, CacheEntry]
+    _clock_ms: int
+
+    def __init__(self, store: Store, quota_bytes: int) -> None:
+        if quota_bytes < 0:
+            raise ValueError("MALFORMED/int.range: quota_bytes must be >= 0")
+        self.store = store
+        self.quota_bytes = quota_bytes
+        self._entries = {}
+        self._clock_ms = 0
+
+    def _tick(self) -> int:
+        """Deterministic logical clock (no wall-clock dependency, so tests are
+        reproducible). A real deployment can replace this with a monotonic
+        source; only relative order matters for LRU."""
+        self._clock_ms = self._clock_ms + 1
+        return self._clock_ms
+
+    # ------------------------------------------------------------------ introspection
+
+    def contains(self, digest: str) -> bool:
+        return digest in self._entries and self._entries[digest].state == CACHE_COLD
+
+    def state_of(self, digest: str) -> str:
+        if digest not in self._entries:
+            return CACHE_ABSENT
+        return self._entries[digest].state
+
+    def total_bytes(self) -> int:
+        total: int = 0
+        for d in self._entries:
+            e: CacheEntry = self._entries[d]
+            if e.state == CACHE_COLD:
+                total = total + e.byte_len
+        return total
+
+    def stats(self) -> CacheStats:
+        total: int = 0
+        count: int = 0
+        pinned: int = 0
+        for d in self._entries:
+            e: CacheEntry = self._entries[d]
+            if e.state == CACHE_COLD:
+                total = total + e.byte_len
+                count = count + 1
+                if e.is_pinned():
+                    pinned = pinned + 1
+        return CacheStats(total, self.quota_bytes, count, pinned)
+
+    # ------------------------------------------------------------------ resumable fetch
+
+    def begin_fetch(self, expected_digest: str) -> str:
+        """Start (or resume tracking of) a partial fetch for `expected_digest`.
+        Returns a handle for `write_chunk`/`finish_fetch`. Safe to call again
+        for a digest already `COLD`: the caller should check `contains()`
+        first to skip a redundant fetch, but calling it anyway just starts a
+        fetch that `finish_fetch` will dedup away (see `Store.commit`)."""
+        if not is_valid_digest(expected_digest):
+            raise ValueError("MALFORMED/field.missing: not a sha256 digest: " + expected_digest)
+        entry: CacheEntry = CacheEntry(expected_digest)
+        entry.handle = self.store.begin()
+        self._entries[expected_digest] = entry
+        return entry.handle
+
+    def write_chunk(self, handle: str, chunk: list[int]) -> None:
+        """Append bytes to an open fetch. Call this any number of times
+        (resumable: a caller that reconnects mid-fetch keeps calling it on the
+        same handle); nothing is visible under the digest until `finish_fetch`."""
+        self.store.write(handle, chunk)
+
+    def abort_fetch(self, expected_digest: str) -> None:
+        """Give up on an in-flight fetch: discard the temp bytes, drop tracking."""
+        if expected_digest in self._entries:
+            entry: CacheEntry = self._entries[expected_digest]
+            if entry.handle != "":
+                self.store.abort(entry.handle)
+            del self._entries[expected_digest]
+
+    def finish_fetch(self, expected_digest: str) -> str:
+        """Verify the accumulated bytes hash to `expected_digest`, enforce
+        quota against the final size, then commit atomically (temp -> final,
+        via `Store.commit`, the in-process equivalent of write-to-temp-then-
+        atomic-rename). On a digest mismatch the entry is marked `ERROR`, the
+        temp bytes are discarded, and `DIGEST_FAILED` is raised: the caller
+        must not retry on the same node without a fresh fetch (common.md §4.2)."""
+        if expected_digest not in self._entries:
+            raise ValueError("LEASE_STALE/task.terminal: no fetch in progress for " + expected_digest)
+        entry: CacheEntry = self._entries[expected_digest]
+        handle: str = entry.handle
+        data: list[int] = self.store.read_temp(handle)
+        actual: str = _sha256.sha256_hex(data)
+        if actual != expected_digest:
+            entry.state = CACHE_ERROR
+            self.store.abort(handle)
+            entry.handle = ""
+            raise ValueError("DIGEST_FAILED/weights: expected " + expected_digest + " got " + actual)
+        byte_len: int = len(data)
+        self._enforce_quota(byte_len, expected_digest)
+        self.store.commit(handle, expected_digest)
+        entry.handle = ""
+        entry.byte_len = byte_len
+        entry.state = CACHE_COLD
+        entry.last_access_ms = self._tick()
+        return expected_digest
+
+    # ------------------------------------------------------------------ one-shot put/get
+
+    def put(self, data: list[int]) -> str:
+        """One-shot put: digest is computed from `data` (so the caller cannot
+        lie about identity), then the same atomic temp-then-commit path as
+        `finish_fetch` is used. Returns the digest."""
+        digest: str = _sha256.sha256_hex(data)
+        if self.contains(digest):
+            self._entries[digest].last_access_ms = self._tick()
+            return digest
+        handle: str = self.begin_fetch(digest)
+        self.write_chunk(handle, data)
+        return self.finish_fetch(digest)
+
+    def get(self, digest: str) -> list[int]:
+        state: str = self.state_of(digest)
+        if state == CACHE_ABSENT:
+            raise ValueError("DIGEST_FAILED/unknown_artifact: " + digest)
+        if state != CACHE_COLD:
+            raise ValueError("RESOURCE_CLOSED/model_handle.closed: " + digest + " is " + state + ", not COLD")
+        self._entries[digest].last_access_ms = self._tick()
+        return self.store.read(digest)
+
+    # ------------------------------------------------------------------ pin / refcount
+
+    def pin(self, digest: str) -> None:
+        """Take a lease on `digest`: while any lease is held the entry is
+        never an eviction candidate (contracts/v1/common.md's
+        `RESOURCE_BUSY`/`model.pinned`)."""
+        if self.state_of(digest) != CACHE_COLD:
+            raise ValueError("RESOURCE_CLOSED/model_handle.closed: cannot pin " + digest + " in state " + self.state_of(digest))
+        self._entries[digest].pin_count = self._entries[digest].pin_count + 1
+
+    def unpin(self, digest: str) -> None:
+        if digest not in self._entries or self._entries[digest].pin_count <= 0:
+            raise ValueError("INTERNAL/assert: unpin without a matching pin: " + digest)
+        self._entries[digest].pin_count = self._entries[digest].pin_count - 1
+
+    def refcount(self, digest: str) -> int:
+        if digest not in self._entries:
+            return 0
+        return self._entries[digest].pin_count
+
+    # ------------------------------------------------------------------ eviction
+
+    def evict_candidates(self) -> list[str]:
+        """Digests eligible for eviction (`COLD`, `pin_count == 0`), oldest
+        `last_access_ms` first (LRU). This is modelcache's own, locally
+        scoped ranking; it is not the scheduler's `evict_candidates` hook
+        from task-lifecycle.md §6 (that one ranks HOT/WARM resident models
+        across nodes). The name is kept the same on purpose, per the
+        instruction to line field/concept names up with the contract rather
+        than invent a different one for the same idea at a smaller scope."""
+        candidates: list[str] = []
+        for d in self._entries:
+            e: CacheEntry = self._entries[d]
+            if e.state == CACHE_COLD and not e.is_pinned():
+                candidates.append(d)
+        n: int = len(candidates)
+        i: int = 1
+        while i < n:
+            key: str = candidates[i]
+            key_t: int = self._entries[key].last_access_ms
+            j: int = i - 1
+            while j >= 0 and self._entries[candidates[j]].last_access_ms > key_t:
+                candidates[j + 1] = candidates[j]
+                j = j - 1
+            candidates[j + 1] = key
+            i = i + 1
+        return candidates
+
+    def evict(self, digest: str) -> None:
+        """Evict one entry right now. Raises `RESOURCE_BUSY` if it is pinned."""
+        if digest not in self._entries:
+            return
+        entry: CacheEntry = self._entries[digest]
+        if entry.is_pinned():
+            raise ValueError("RESOURCE_BUSY/model.pinned: " + digest + " has " + str(entry.pin_count) + " active lease(s)")
+        entry.state = CACHE_EVICTING
+        if entry.state == CACHE_EVICTING and entry.handle == "":
+            self.store.remove(digest)
+        del self._entries[digest]
+
+    def _enforce_quota(self, incoming_bytes: int, keep_digest: str) -> None:
+        """Evict LRU-unpinned entries (never `keep_digest` itself, which has
+        not committed yet) until `incoming_bytes` fits under quota, or raise
+        `NO_CAPACITY` if nothing more can be evicted."""
+        while self.total_bytes() + incoming_bytes > self.quota_bytes:
+            candidates: list[str] = self.evict_candidates()
+            victim: str = ""
+            for c in candidates:
+                if c != keep_digest:
+                    victim = c
+                    break
+            if victim == "":
+                raise ValueError("NO_CAPACITY/mem.reserve: quota_bytes=" + str(self.quota_bytes) + " cannot fit " + str(incoming_bytes) + " more bytes; no unpinned entry left to evict")
+            self.evict(victim)
