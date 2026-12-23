@@ -3,7 +3,7 @@
 ## Package install
 
 ```sh
-daomai install tigr_sha256-0.4.0 tigr_modelcache-0.1.1
+daomai install tigr_sha256-0.4.1 tigr_modelcache-0.1.2
 ```
 
 Use DaoMai 0.2.36 for the verified source and native x64 smoke checks. Set
@@ -89,6 +89,9 @@ daomai build tests/test_cache.tg --path $runtime --strict --no-cache --target li
 
 Run `out/test-cache-linux` on Linux. Each run prints `ALL TESTS PASSED`.
 
+The leak gate builds `tests/leak_driver.tg` with `--strict --mem-stats`; the live
+block count must be the same after 1 and 100 rounds.
+
 For the native disk tests supply checkouts of `tigr_fs` and, on Windows,
 `tigr_win32`. These commands assume sibling repositories.
 
@@ -106,7 +109,7 @@ memory and disk gates use DaoMai 0.2.36 and the source revisions below.
 
 | Module | Real version checked | What this module uses it for |
 |---|---|---|
-| `tigr_sha256` | v0.4.0 (`E:\github\tigr_sha256\update.json`) | `sha256.sha256_hex(data)` for digest identity |
+| `tigr_sha256` | v0.4.1 | `sha256.sha256_hex(data)` for digest identity |
 | `tigr_fs` | v0.2.3 and native checkout `b8597a89aa29c0b1ddeb7b87bdc5dbd9b631f228` | vendored pure path helpers and external native filesystem adapter |
 | `tigr_win32` | native checkout `90d8acd0e407d677836f4d801232ac971f5b5856` | native Windows dependency of `tigr_fs` |
 
@@ -115,7 +118,8 @@ checkouts at `E:\github\tigr_sha256` and `E:\github\tigr_fs`, per
 `docs/modules.md`'s documented manual-installation layout: "place the source
 under `modules/` and keep its layout"), instead of fetched with
 `daomai install`, because the task that created this repository was told not
-to run `daomai install`. See `module/VENDORED.md` for exact provenance
+to run `daomai install`. The vendored SHA-2 sources are from `tigr_sha256` v0.4.1; v0.4.0 leaks
+memory on every hash in native builds. See `module/VENDORED.md` for exact provenance
 (files copied, source version, license).
 
 ## CacheState mapping to contracts/v1/wire.md §5.1

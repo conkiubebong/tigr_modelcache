@@ -1,0 +1,28 @@
+"""Leak gate: N rounds of put and get. Build with --strict --mem-stats and
+compare the live block count for different N; it must not grow with N.
+    out/leak_driver 1
+    out/leak_driver 100
+"""
+
+import sys
+from tigr_modelcache import ModelCache, MemStore
+
+
+def round_trip() -> None:
+    cache: ModelCache = ModelCache(MemStore(), 1024)
+    data: list[int] = [1, 2, 3]
+    digest: str = cache.put(data)
+    back: list[int] = cache.get(digest)
+    if len(back) != 3:
+        raise ValueError("get returned the wrong bytes")
+
+
+def main() -> None:
+    argv: list[str] = sys.argv
+    rounds: int = int(argv[1])
+    for i in range(rounds):
+        round_trip()
+    print("rounds", rounds)
+
+
+main()
