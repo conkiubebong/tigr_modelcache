@@ -14,7 +14,7 @@
   "imports": [
     "tigr_modelcache"
   ],
-  "latest": "v0.1.1",
+  "latest": "v0.1.2",
   "versions": {
     "v0.1.1": {
       "url": "https://github.com/conkiubebong/tigr_modelcache/releases/download/v0.1.1/tigr_modelcache-v0.1.1.zip",
@@ -35,6 +35,14 @@
       },
       "toolchain": "DaoMai 0.2.36",
       "baseline_commit": "531205aecf8f0b824f02912c614e87001c1b8e03"
+    },
+    "v0.1.2": {
+      "url": "https://github.com/conkiubebong/tigr_modelcache/releases/download/v0.1.2/tigr_modelcache-v0.1.2.zip",
+      "sha256": "70f0b5bc8d03b065f1eea63d0ba67d82ea5bfcba9343fc9cc70f9b0741aa079b",
+      "date": "2026-12-24",
+      "dependencies": {
+        "tigr_sha256": "v0.4.1"
+      }
     }
   },
   "verified_targets": [
