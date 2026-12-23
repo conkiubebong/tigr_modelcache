@@ -24,3 +24,5 @@ If `tigr_sha256` or `tigr_fs` publish a real release, re-vendoring (or, once
 this repository is itself published, switching to `daomai install`) should
 re-copy from the new `update.json`-pinned source, not patch these copies in
 place.
+
+The path helpers are ports of Go `path/filepath` and Rust `std::path`; their notices are in `tigr_modelcache/LICENSE-UPSTREAM`.
